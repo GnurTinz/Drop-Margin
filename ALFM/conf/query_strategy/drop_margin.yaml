@@ -1,0 +1,13 @@
+# @package _global_
+# DropMargin: Analytical Dropout-Margin Z-Score & Bonferroni Adaptive Thresholding.
+# 100% black-box with respect to the frozen foundation model (no Stage 0 cache required).
+defaults:
+  - override /init_strategy: random_init  # fair comparison with alfamix, badge, margins, uherding
+
+query_strategy:
+  name: drop_margin
+  params:
+    dropout_p: null           # null = read automatically from classifier.dropout.p (0.75)
+    alpha: 0.5                # decay exponent in tau_eps(t) = z_0 / (s_t ** alpha)
+    kmeans_weight_beta: 0.0   # 0.0 = unweighted K-Means; >0 weights candidates by q_u^beta
+    batch_size: 4096          # unlabeled samples per vectorized GPU chunk
