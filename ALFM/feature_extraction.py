@@ -1,8 +1,11 @@
 """Script to extract and save image features using pretrained backbones."""
 
 import os
+import uuid
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+os.environ.setdefault("USER", os.environ.get("USERNAME", "user"))
+os.environ.setdefault("ALFM_SHM_ID", f"{os.getpid()}-{uuid.uuid4().hex[:8]}")
 
 import hydra
 from dotenv import dotenv_values

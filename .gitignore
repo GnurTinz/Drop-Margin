@@ -1,6 +1,14 @@
-# Documentation & reference materials (non-source)
+# Documentation, markdown reports & reference materials (keep root README.md only)
 docs/
 *.pdf
+*.md
+!/README.md
+!/readme.md
+
+# Kaggle experiment notebooks & downloaded result archives
+/kaggle_notebooks/
+/kaggle_results/
+*.ipynb
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

@@ -63,19 +63,102 @@ def kmeans_plus_plus_init(features: NDArray[np.float32], k: int) -> NDArray[np.i
     return np.array(centroids)
 
 
+def _torch_gpu_kmeans(
+    vectors: torch.Tensor,
+    init_centroids: torch.Tensor,
+    niter: int = 100,
+    weights: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Fast exact Lloyd K-Means on GPU (fallback when faiss is CPU-only).
+
+    Runs on ``vectors.device`` (CUDA) with chunked distance computation so peak VRAM
+    stays small even for N=75k, D=1024, K=101 while finishing 100 iterations in ~0.2s.
+    """
+    n, d = vectors.shape
+    k = init_centroids.shape[0]
+    centroids = init_centroids.clone().float()
+    x = vectors.float()
+    x_sq = (x * x).sum(dim=1, keepdim=True)  # (N, 1)
+    w = weights.float() if weights is not None else None
+    chunk = 16384
+    prev_assign: Optional[torch.Tensor] = None
+
+    for _ in range(niter):
+        c_sq = (centroids * centroids).sum(dim=1).unsqueeze(0)  # (1, K)
+        assign = torch.empty(n, dtype=torch.long, device=x.device)
+        for s in range(0, n, chunk):
+            e = min(s + chunk, n)
+            dists = x_sq[s:e] + c_sq - 2.0 * (x[s:e] @ centroids.t())
+            assign[s:e] = dists.argmin(dim=1)
+
+        if prev_assign is not None and torch.equal(assign, prev_assign):
+            break
+        prev_assign = assign
+
+        new_centroids = torch.zeros((k, d), dtype=torch.float32, device=x.device)
+        if w is None:
+            counts = torch.bincount(assign, minlength=k).float()
+            new_centroids.index_add_(0, assign, x)
+        else:
+            counts = torch.zeros(k, dtype=torch.float32, device=x.device)
+            counts.index_add_(0, assign, w)
+            new_centroids.index_add_(0, assign, x * w.unsqueeze(1))
+
+        non_empty = counts > 0
+        centroids[non_empty] = new_centroids[non_empty] / counts[non_empty].unsqueeze(1)
+
+    return centroids
+
+
 def cluster_features(
     features: NDArray[np.float32],
     num_samples: int,
     weights: Optional[NDArray[np.float32]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     num_samples = int(num_samples)  # np int scalars cause problems with faiss
-    use_gpu = getattr(faiss, "get_num_gpus", lambda: 0)() > 0
+    features = np.ascontiguousarray(features, dtype=np.float32)
+    use_faiss_gpu = getattr(faiss, "get_num_gpus", lambda: 0)() > 0
+
+    if not use_faiss_gpu and torch.cuda.is_available():
+        device = torch.device("cuda")
+        vectors = torch.from_numpy(features).to(device)
+        init_idx = _kmeans_pp_init_safe(vectors, num_samples)
+        w_t = (
+            torch.from_numpy(np.ascontiguousarray(weights, dtype=np.float32).ravel()).to(device)
+            if weights is not None
+            else None
+        )
+        centroids = _torch_gpu_kmeans(vectors, vectors[init_idx], niter=100, weights=w_t)
+
+        # Compute nearest centroid and closest point per cluster on GPU (chunked)
+        n = vectors.shape[0]
+        x_sq = (vectors * vectors).sum(dim=1, keepdim=True)
+        c_sq = (centroids * centroids).sum(dim=1).unsqueeze(0)
+        sq_dist = torch.empty(n, dtype=torch.float32, device=device)
+        cluster_idx = torch.empty(n, dtype=torch.long, device=device)
+        for s in range(0, n, 16384):
+            e = min(s + 16384, n)
+            dmat = (x_sq[s:e] + c_sq - 2.0 * (vectors[s:e] @ centroids.t())).clamp(min=0.0)
+            sq_dist[s:e], cluster_idx[s:e] = dmat.min(dim=1)
+
+        sq_dist_cpu = sq_dist.cpu()
+        cluster_idx_cpu = cluster_idx.cpu()
+        selected = torch.zeros(num_samples, dtype=torch.int64)
+        for i in range(num_samples):
+            idx = torch.nonzero(cluster_idx_cpu == i).ravel()
+            if len(idx) > 0:
+                selected[i] = idx[sq_dist_cpu[idx].argmin()]
+            else:
+                # Fallback to globally nearest point to centroid i if cluster empty
+                c_dists = ((vectors - centroids[i]) ** 2).sum(dim=1)
+                selected[i] = int(c_dists.argmin().item())
+        return selected, cluster_idx_cpu
 
     kmeans = faiss.Kmeans(
         features.shape[1],
         num_samples,
         niter=100,
-        gpu=1 if use_gpu else False,
+        gpu=1 if use_faiss_gpu else False,
         verbose=False,
         min_points_per_centroid=1,
         max_points_per_centroid=512,
@@ -160,20 +243,28 @@ def select_unique_nearest_to_centroids(
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     vectors = torch.from_numpy(features).to(device)
-    use_gpu = getattr(faiss, "get_num_gpus", lambda: 0)() > 0
-
-    kmeans = faiss.Kmeans(
-        features.shape[1],
-        num_samples,
-        niter=niter,
-        gpu=1 if use_gpu else False,
-        verbose=False,
-        min_points_per_centroid=1,
-        max_points_per_centroid=512,
-    )
+    use_faiss_gpu = getattr(faiss, "get_num_gpus", lambda: 0)() > 0
     init_idx = _kmeans_pp_init_safe(vectors, num_samples)
-    kmeans.train(features, weights=kmeans_weights, init_centroids=features[init_idx])
-    centroids = torch.from_numpy(kmeans.centroids).to(device)
+
+    if not use_faiss_gpu and torch.cuda.is_available():
+        w_t = (
+            torch.from_numpy(kmeans_weights).to(device)
+            if kmeans_weights is not None
+            else None
+        )
+        centroids = _torch_gpu_kmeans(vectors, vectors[init_idx], niter=niter, weights=w_t)
+    else:
+        kmeans = faiss.Kmeans(
+            features.shape[1],
+            num_samples,
+            niter=niter,
+            gpu=1 if use_faiss_gpu else False,
+            verbose=False,
+            min_points_per_centroid=1,
+            max_points_per_centroid=512,
+        )
+        kmeans.train(features, weights=kmeans_weights, init_centroids=features[init_idx])
+        centroids = torch.from_numpy(kmeans.centroids).to(device)
 
     dist = torch.cdist(centroids, vectors)  # (k, n) Euclidean distances
     min_dist, nn_idx = dist.min(dim=1)

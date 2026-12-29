@@ -1,9 +1,9 @@
-"""DropMargin active learning query strategy.
+"""DropMargin: Closed-Loop Standard-Error-Scaled Disagreement Active Learning.
 
-Analytical, black-box, zero-hyperparameter active learning built directly on top of
-the standard ALFM linear head ``Dropout(p) -> BatchNorm1d -> Linear(W, b)``:
+Self-contained, zero-hyperparameter, 100% black-box active learning strategy built
+directly on the standard ALFM linear head ``Dropout(p) -> BatchNorm1d -> Linear(W, b)``:
 
-1. **Exact Analytical Dropout-Margin Z-Score (M -> inf limit of DropQuery):**
+1. **Exact Analytical Dropout-Margin Z-Score (2-Matmul Formulation):**
    For every unlabeled sample ``u`` with frozen encoder embedding ``h_u`` and
    eval-mode BatchNorm output ``z_u = (h_u - mu) / s``, inverted feature dropout
    with rate ``p`` applied before BatchNorm induces zero-mean perturbation
@@ -16,22 +16,26 @@ the standard ALFM linear head ``Dropout(p) -> BatchNorm1d -> Linear(W, b)``:
 
    and the Gaussian CLT flip probability is ``q_u = Phi(-eps*(u)) in (0, 0.5]``.
 
-2. **Bonferroni + O(1 / sqrt(s_t)) Adaptive Threshold:**
-   With ``C`` classes and ``s_t = |D_l| / C`` labeled samples per class, the
-   multi-class union bound ``C * Phi(-z_0) = 0.5`` yields the parameter-free anchor
+2. **Unified Disagreement Rate x Standard-Error Ratio (0 Hyperparameters):**
+   Computes the target candidate pool size ``M_t in [B, |U_t|]`` via:
 
-       ``z_0 = Phi^{-1}(1 - 1 / (2C)) = sqrt(2) * erfinv(1 - 1 / C)``,
-       ``tau_eps(t) = z_0 / sqrt(s_t)``  (equivalently ``tau_q(t) = Phi(-tau_eps(t))``).
+       ``eta_t = 1.0 if |D_l^(t)| == 0 else min(1.0, sqrt(B / |D_l^(t)|))``,
+       ``M_t   = ceil(B + rho_t * eta_t * (|U_t| - B))``,
 
-   Filtering and ranking operate directly on ``eps*(u) <= tau_eps(t)`` to avoid
-   float32 underflow in ``Phi(-eps)`` at large ``eps``. If fewer than ``B``
-   samples satisfy the threshold, the ``B`` unlabeled samples with smallest
-   ``eps*(u)`` are taken (continuous top-B floor; never random fallback).
+   where ``rho_t in [0, 1]`` estimates the disagreement-region probability mass:
+   - At round ``t = 1`` (no ``f_0`` yet): intra-round Bonferroni disagreement
+     ``rho_1 = mean(eps_1*(u) <= z_0)`` with ``z_0 = Phi^{-1}(1 - 1 / (2C))``
+     (or ``1.0`` on cold start ``|D_l| == 0``).
+   - At rounds ``t >= 2``: inter-round empirical prediction churn
+     ``rho_t = mean(y_hat_u^(t) != y_hat_u^(t-1))`` between consecutive eval
+     models ``f_{t-1}`` and ``f_t``.
 
-3. **Diverse Batch Selection:**
-   Select ``B`` unique representatives from the candidate pool via Faiss K-Means
-   (``select_unique_nearest_to_centroids``) on L2-normalized ``z_u``, optionally
-   weighted by ``q_u ** kmeans_weight_beta`` when ``kmeans_weight_beta > 0``.
+3. **Diverse Batch Selection (or Top-B Ablation):**
+   - Default (``topk=False``): selects ``B`` unique representatives from the
+     Top-``M_t`` lowest-``eps*(u)`` candidates via unweighted Unique-Nearest
+     Faiss K-Means on L2-normalized ``z_u`` (skipping K-Means when ``M_t == B``).
+   - Ablation (``topk=True``): pure uncertainty selection taking the exact ``B``
+     samples with smallest ``eps*(u)`` (no K-Means).
 """
 
 import logging
@@ -39,7 +43,6 @@ import math
 import time
 from typing import Any
 from typing import Dict
-from typing import List
 from typing import Optional
 
 import numpy as np
@@ -54,6 +57,7 @@ from ALFM.src.query_strategies.base_query import BaseQuery
 
 DELTA = 1e-8
 _SQRT2 = math.sqrt(2.0)
+_CHUNK_SIZE = 4096
 
 
 def bonferroni_z0(num_classes: int) -> float:
@@ -68,14 +72,9 @@ def normal_cdf_neg(x: torch.Tensor) -> torch.Tensor:
     return 0.5 * torch.erfc(x / _SQRT2)
 
 
-def normal_cdf_neg_scalar(x: float) -> float:
-    """Scalar version of ``Phi(-x)``."""
-    if math.isinf(x):
-        return 0.0 if x > 0 else 1.0
-    return 0.5 * math.erfc(x / _SQRT2)
-
-
-def _batchnorm_inv_scale(feature_extractor: nn.Module, dim: int, device: torch.device) -> torch.Tensor:
+def _batchnorm_inv_scale(
+    feature_extractor: nn.Module, dim: int, device: torch.device
+) -> torch.Tensor:
     """Return coordinate-wise scaling ``|gamma_j| / sqrt(running_var_j + eps)`` of BatchNorm1d."""
     if not isinstance(feature_extractor, nn.BatchNorm1d):
         raise TypeError(
@@ -112,18 +111,6 @@ def compute_drop_margin_eps(
         ``||(w_c - w_{y_hat}) * h_tilde||_2^2 = (h_sq @ W_sq^T)_c + (h_sq @ W_sq^T)_{y_hat} - 2 ((h_sq * w_{y_hat}) @ W^T)_c``
     requiring only two ``(B, D) @ (D, C)`` matrix multiplications instead of
     materializing a ``(B, C, D)`` tensor.
-
-    Args:
-        h: raw frozen encoder features, shape ``(B, D)``.
-        z: eval-mode BatchNorm features ``BN(h)``, shape ``(B, D)``.
-        inv_std: BatchNorm inverse scale ``1 / sqrt(var + eps)``, shape ``(D,)``.
-        weight: linear classifier weight matrix ``W``, shape ``(C, D)``.
-        bias: optional linear classifier bias ``b``, shape ``(C,)``.
-        dropout_p: pre-BatchNorm dropout probability ``p in (0, 1)``.
-        delta: numerical guard added to the denominator.
-
-    Returns:
-        ``eps_star`` of shape ``(B,)`` (non-negative float32 tensor).
     """
     if not 0.0 < dropout_p < 1.0:
         raise ValueError(f"dropout_p must be in (0, 1), got {dropout_p}")
@@ -155,57 +142,65 @@ def compute_drop_margin_eps(
     return eps_all.min(dim=1).values
 
 
-class DropMargin(BaseQuery):
-    """Parameter-free analytical Dropout-Margin active learning query strategy."""
+def compute_sqrt_leverage(budget: int, num_labeled: int) -> float:
+    """Compute dimensionless standard-error ratio ``eta_t = min(1, sqrt(B / |D_l|))``."""
+    if budget <= 0:
+        raise ValueError(f"budget must be positive, got {budget}")
+    if num_labeled <= 0:
+        return 1.0
+    return min(1.0, math.sqrt(float(budget) / float(num_labeled)))
 
-    def __init__(
-        self,
-        dropout_p: Optional[float] = None,
-        alpha: float = 0.5,
-        kmeans_weight_beta: float = 0.0,
-        batch_size: int = 4096,
-        **params: Any,
-    ) -> None:
+
+def compute_pool_size(
+    num_unlabeled: int,
+    budget: int,
+    num_labeled: int,
+    disagreement_rate: float,
+    topk: bool = False,
+) -> int:
+    """Compute DropMargin target candidate pool size ``M_t in [B, |U_t|]``.
+
+    When ``topk=True``, returns ``min(budget, num_unlabeled)`` (pure Top-B ablation).
+    Otherwise uses:
+        ``M_t = ceil(B + rho_t * min(1, sqrt(B / |D_l|)) * (|U_t| - B))``
+    with cold-start ``|D_l| == 0`` returning ``|U_t|``.
+    """
+    if num_unlabeled <= 0 or budget <= 0:
+        raise ValueError(
+            f"num_unlabeled ({num_unlabeled}) and budget ({budget}) must be positive"
+        )
+    if topk:
+        return min(int(budget), int(num_unlabeled))
+    if budget >= num_unlabeled or num_labeled <= 0:
+        return int(num_unlabeled)
+
+    rho = min(1.0, max(0.0, float(disagreement_rate)))
+    eta = compute_sqrt_leverage(budget, num_labeled)
+    raw_m = float(budget) + rho * eta * float(num_unlabeled - budget)
+    return max(int(budget), min(int(num_unlabeled), int(math.ceil(raw_m))))
+
+
+class DropMargin(BaseQuery):
+    """Zero-hyperparameter Closed-Loop Standard-Error-Scaled DropMargin query strategy."""
+
+    def __init__(self, topk: bool = False, **params: Any) -> None:
         """Create the DropMargin sampler.
 
         Args:
-            dropout_p: pre-BatchNorm dropout probability ``p``. If ``None`` (default),
-                reads ``self.model.classifier.dropout.p`` automatically so no query
-                hyperparameter needs to be tuned.
-            alpha: decay exponent in ``tau_eps(t) = z_0 / (s_t ** alpha)`` (``alpha >= 0``,
-                default ``0.5``). Higher values shrink the candidate pool faster as
-                labeled samples per class ``s_t`` grow.
-            kmeans_weight_beta: optional exponent ``beta >= 0`` for weighting K-Means
-                candidates by ``q_u ** beta`` (``0.0`` = unweighted K-Means).
-            batch_size: unlabeled samples per vectorized GPU chunk.
+            topk: if ``True``, run pure Top-B uncertainty ablation (skip K-Means).
         """
         super().__init__(**params)
-        if dropout_p is not None and not 0.0 < float(dropout_p) < 1.0:
-            raise ValueError(f"dropout_p must be in (0, 1) or None, got {dropout_p}")
-        if float(alpha) < 0.0:
-            raise ValueError(f"alpha must be >= 0, got {alpha}")
-        if float(kmeans_weight_beta) < 0.0:
-            raise ValueError(
-                f"kmeans_weight_beta must be >= 0, got {kmeans_weight_beta}"
-            )
-
-        self.dropout_p: Optional[float] = None if dropout_p is None else float(dropout_p)
-        self.alpha = float(alpha)
-        self.kmeans_weight_beta = float(kmeans_weight_beta)
-        self.batch_size = int(batch_size)
+        self.topk = bool(topk)
         self.num_classes = max(2, int(len(np.unique(self.labels))))
-        self.history: List[Dict[str, Any]] = []
+        self._prev_preds: Optional[NDArray[np.int64]] = None
 
-    def _resolve_dropout_p(self) -> float:
-        if self.dropout_p is not None:
-            return self.dropout_p
+    def _classifier_dropout_p(self) -> float:
         classifier = getattr(self.model, "classifier", None)
         drop_mod = getattr(classifier, "dropout", None)
         p = float(getattr(drop_mod, "p", 0.75))
         if not 0.0 < p < 1.0:
             raise ValueError(
-                f"Classifier dropout.p must be in (0, 1) for DropMargin, got {p}. "
-                "Specify query_strategy.params.dropout_p explicitly if training with dropout_p=0."
+                f"Classifier dropout.p must be in (0, 1) for DropMargin, got {p}."
             )
         return p
 
@@ -219,29 +214,18 @@ class DropMargin(BaseQuery):
             return int(clf_c)
         return self.num_classes
 
-    def _threshold_eps(self, num_classes: int) -> tuple[float, float, float]:
-        """Return ``(z_0, tau_eps, tau_q)`` from Bonferroni + O(1 / s_t^alpha) schedule."""
-        z0 = bonferroni_z0(num_classes)
-        samples_per_class = float(np.count_nonzero(self.labeled_pool)) / num_classes
-        if samples_per_class <= 0.0:
-            return z0, float("inf"), 0.0
-        tau_eps = z0 / (samples_per_class ** self.alpha)
-        tau_q = normal_cdf_neg_scalar(tau_eps)
-        return z0, tau_eps, tau_q
-
     def meta_dict(self) -> Dict[str, Any]:
         return {
             "iteration": None,
-            "alpha": None,
-            "z0": None,
-            "tau_eps": None,
-            "tau_q": None,
-            "dropout_p": None,
+            "topk": None,
+            "num_labeled": None,
+            "disagreement_rate": None,
+            "sqrt_leverage": None,
+            "effective_ratio": None,
             "num_unlabeled": None,
             "budget": None,
             "num_candidates": None,
             "candidate_ratio": None,
-            "used_top_b_floor": None,
             "mean_cand_eps": None,
             "mean_cand_q": None,
             "query_time_s": None,
@@ -254,7 +238,7 @@ class DropMargin(BaseQuery):
         z_u: torch.Tensor,
         dropout_p: float,
     ) -> torch.Tensor:
-        """Compute exact ``eps*(u)`` across all unlabeled samples in GPU chunks."""
+        """Compute exact analytical ``eps*(u)`` across all unlabeled samples in GPU chunks."""
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         classifier = self.model.classifier
         feature_extractor, linear = classifier.feature_extractor, classifier.linear
@@ -270,8 +254,8 @@ class DropMargin(BaseQuery):
         n = len(raw_features)
         eps_star = torch.empty((n,), dtype=torch.float32)
 
-        for start in range(0, n, self.batch_size):
-            end = start + self.batch_size
+        for start in range(0, n, _CHUNK_SIZE):
+            end = start + _CHUNK_SIZE
             h_chunk = torch.from_numpy(
                 np.ascontiguousarray(raw_features[start:end], dtype=np.float32)
             ).to(device)
@@ -295,37 +279,62 @@ class DropMargin(BaseQuery):
             )
 
         raw_unlabeled = self.features[unlabeled_indices]
-        # Loads best checkpoint into self.model.classifier and returns eval-mode BN embeddings z_u
-        _, z_u = self.model.get_probs_and_embedding(raw_unlabeled, dropout=False)
+        # Loads best checkpoint into self.model.classifier and returns eval-mode probs & BN embeddings z_u
+        probs, z_u = self.model.get_probs_and_embedding(raw_unlabeled, dropout=False)
 
-        dropout_p = self._resolve_dropout_p()
+        dropout_p = self._classifier_dropout_p()
         num_classes = self._resolve_num_classes()
-        z0, tau_eps, tau_q = self._threshold_eps(num_classes)
-
+        num_labeled = int(np.count_nonzero(self.labeled_pool))
         eps_star = self._compute_all_eps_star(raw_unlabeled, z_u, dropout_p)
 
-        # Filter directly on eps*(u) <= tau_eps(t) to avoid float32 CDF underflow
-        candidates = torch.nonzero(eps_star <= tau_eps, as_tuple=False).flatten()
-        used_top_b_floor = False
-        if len(candidates) < num_samples:
-            used_top_b_floor = True
-            _, top_pos = torch.topk(eps_star, k=num_samples, largest=False)
+        # Unified disagreement rate rho_t:
+        # - Round 1 (no f_0): intra-round Bonferroni disagreement mean(eps*(u) <= z_0)
+        # - Rounds t >= 2: inter-round empirical prediction churn mean(y^(t) != y^(t-1))
+        curr_preds = probs.argmax(dim=1).detach().cpu().numpy().astype(np.int64)
+        if self._prev_preds is None:
+            if num_labeled <= 0:
+                disagreement_rate = 1.0
+            else:
+                z0 = bonferroni_z0(num_classes)
+                disagreement_rate = float((eps_star <= z0).float().mean().item())
+        else:
+            prev_on_u = self._prev_preds[unlabeled_indices]
+            valid = prev_on_u >= 0
+            disagreement_rate = (
+                float(np.mean(curr_preds[valid] != prev_on_u[valid]))
+                if np.any(valid)
+                else 1.0
+            )
+        next_prev = np.full(len(self.features), -1, dtype=np.int64)
+        next_prev[unlabeled_indices] = curr_preds
+        self._prev_preds = next_prev
+
+        sqrt_leverage = compute_sqrt_leverage(num_samples, num_labeled)
+        target_pool_size = compute_pool_size(
+            num_unlabeled=num_unlabeled,
+            budget=num_samples,
+            num_labeled=num_labeled,
+            disagreement_rate=disagreement_rate,
+            topk=self.topk,
+        )
+
+        if target_pool_size >= num_unlabeled:
+            candidates = torch.arange(num_unlabeled, dtype=torch.int64)
+        else:
+            _, top_pos = torch.topk(eps_star, k=target_pool_size, largest=False)
             candidates, _ = torch.sort(top_pos)
 
         num_candidates = len(candidates)
         cand_eps = eps_star[candidates]
         cand_q = normal_cdf_neg(cand_eps)
 
-        # Diverse selection via Unique-Nearest Faiss K-Means on L2-normalized z_u
-        candidate_vectors = F.normalize(z_u[candidates]).numpy()
-        weights: Optional[NDArray[np.float32]] = None
-        if self.kmeans_weight_beta > 0.0 and num_candidates > num_samples:
-            weights = (cand_q ** self.kmeans_weight_beta).numpy().astype(np.float32)
-
-        selected = select_unique_nearest_to_centroids(
-            candidate_vectors, num_samples, weights=weights
-        )
-        chosen = candidates[selected]
+        # Diverse selection via unweighted Unique-Nearest Faiss K-Means (skipped when M_t == B / topk=True)
+        if num_candidates == num_samples:
+            chosen = candidates
+        else:
+            candidate_vectors = F.normalize(z_u[candidates], dim=1).numpy()
+            selected = select_unique_nearest_to_centroids(candidate_vectors, num_samples)
+            chosen = candidates[selected]
 
         mask = np.zeros(len(self.features), dtype=bool)
         mask[unlabeled_indices[chosen.numpy()]] = True
@@ -338,28 +347,29 @@ class DropMargin(BaseQuery):
         elapsed = time.perf_counter() - start_time
         mean_cand_eps = float(cand_eps.mean().item()) if num_candidates > 0 else float("nan")
         mean_cand_q = float(cand_q.mean().item()) if num_candidates > 0 else float("nan")
+        effective_ratio = 0.0 if self.topk else disagreement_rate * sqrt_leverage
 
         self.meta_data = {
             "iteration": int(self.iteration),
-            "alpha": float(self.alpha),
-            "z0": float(z0),
-            "tau_eps": float(tau_eps),
-            "tau_q": float(tau_q),
-            "dropout_p": float(dropout_p),
+            "topk": bool(self.topk),
+            "num_labeled": int(num_labeled),
+            "disagreement_rate": float(disagreement_rate),
+            "sqrt_leverage": float(sqrt_leverage),
+            "effective_ratio": float(effective_ratio),
             "num_unlabeled": int(num_unlabeled),
             "budget": int(num_samples),
             "num_candidates": int(num_candidates),
             "candidate_ratio": num_candidates / num_unlabeled,
-            "used_top_b_floor": bool(used_top_b_floor),
             "mean_cand_eps": mean_cand_eps,
             "mean_cand_q": mean_cand_q,
             "query_time_s": elapsed,
         }
-        self.history.append(dict(self.meta_data))
 
+        mode_tag = "topk" if self.topk else "default"
         logging.info(
-            f"drop_margin [iter {self.iteration}] alpha={self.alpha:g}, tau_eps={tau_eps:.4f} (tau_q={tau_q:.4f}), "
-            + f"|I|={num_candidates} ({num_candidates / num_unlabeled:.4f}), B={num_samples}, "
-            + f"floor={used_top_b_floor}, mean_q={mean_cand_q:.4f}, query time={elapsed:.2f}s"
+            f"drop_margin({mode_tag}) [iter {self.iteration}] rho={disagreement_rate:.4f}, "
+            + f"sqrt_eta={sqrt_leverage:.4f} (eff={effective_ratio:.4f}), "
+            + f"|I|={num_candidates} ({num_candidates / num_unlabeled:.4f}), "
+            + f"B={num_samples}, mean_q={mean_cand_q:.4f}, query time={elapsed:.2f}s"
         )
         return mask

@@ -5,8 +5,8 @@ results from ``{LOG_DIR}/results/{dataset}/{model}/*.csv``, aggregates metrics
 across seeds (mean +/- std), prints a summary table, and saves plots to
 ``{LOG_DIR}/plots/{dataset}/{model}/``.
 
-Automatically separates multiple ``drop_margin`` configuration variants by
-``(dropout_p, kmeans_weight_beta)`` so different ablations are never merged together.
+Automatically separates ``drop_margin`` default runs from ``topk=True``
+ablation runs so different ablations are never merged together.
 
 Usage:
     python -m ALFM.plot_results --dataset aircraft --model dino_vit_B14
@@ -124,37 +124,13 @@ def resolve_log_dir(cli_log_dir: Optional[str]) -> Path:
     return (repo_root / "ALFM" / "logs").resolve()
 
 
-def _parse_float_or_none_filter(raw: Optional[List[str]]) -> Optional[List[Optional[float]]]:
-    if not raw:
-        return None
-    out: List[Optional[float]] = []
-    for item in raw:
-        if item.lower() in ("null", "none", "auto"):
-            out.append(None)
-        else:
-            out.append(float(item))
-    return out
-
-
 def _format_variant_label(
     strategy: str,
     params: Dict[str, Any],
     init_name: Optional[str] = None,
 ) -> str:
     if strategy == "drop_margin":
-        p_raw = params.get("dropout_p", None)
-        alpha = float(params.get("alpha", 0.5))
-        beta = float(params.get("kmeans_weight_beta", 0.0))
-
-        extras: List[str] = []
-        if p_raw is not None:
-            extras.append(f"p={float(p_raw):g}")
-        if not np.isclose(alpha, 0.5):
-            extras.append(f"alpha={alpha:g}")
-        if not np.isclose(beta, 0.0):
-            extras.append(f"beta={beta:g}")
-
-        return f"DropMargin ({', '.join(extras)})" if extras else "DropMargin"
+        return "DropMargin (Top-K)" if bool(params.get("topk", False)) else "DropMargin"
 
     base = DISPLAY_NAMES.get(strategy, strategy)
     if strategy == "drop_query" and init_name and init_name != "centroid_init":
@@ -171,9 +147,6 @@ def load_experiments(
     max_iterations: Optional[int] = None,
     budget_init: Optional[int] = None,
     budget_step: Optional[int] = None,
-    dropout_ps: Optional[List[Optional[float]]] = None,
-    betas: Optional[List[float]] = None,
-    alphas: Optional[List[float]] = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     cfg_dir = log_dir / "configs" / dataset / model
     res_dir = log_dir / "results" / dataset / model
@@ -206,25 +179,6 @@ def load_experiments(
         if budget_step is not None and b_step != budget_step:
             continue
 
-        if strategy == "drop_margin":
-            p_raw = params.get("dropout_p", None)
-            p_val = None if p_raw is None else float(p_raw)
-            alpha_val = float(params.get("alpha", 0.5))
-            beta_val = float(params.get("kmeans_weight_beta", 0.0))
-
-            if dropout_ps is not None:
-                matched_p = any(
-                    (p_val is None and cand is None)
-                    or (p_val is not None and cand is not None and np.isclose(p_val, cand))
-                    for cand in dropout_ps
-                )
-                if not matched_p:
-                    continue
-            if alphas and not any(np.isclose(alpha_val, a) for a in alphas):
-                continue
-            if betas and not any(np.isclose(beta_val, b) for b in betas):
-                continue
-
         csv_path = res_dir / f"{yaml_path.stem}.csv"
         if not csv_path.is_file():
             continue
@@ -249,8 +203,7 @@ def load_experiments(
     if not rows:
         raise RuntimeError(
             f"No matching experiment CSVs found under {res_dir} "
-            f"(strategies={strategies}, seeds={seeds}, iterations={max_iterations}, "
-            f"dropout_p={dropout_ps}, beta={betas})"
+            f"(strategies={strategies}, seeds={seeds}, iterations={max_iterations})"
         )
 
     results_df = pd.concat(rows, ignore_index=True)
@@ -698,7 +651,7 @@ def plot_drop_margin_diagnostics(
     markers = {v: VARIANT_MARKERS[i % len(VARIANT_MARKERS)] for i, v in enumerate(variants)}
     specs = [
         ("candidate_ratio", "Candidate Ratio |I| / |D_u| (%)", 100.0),
-        ("tau_eps", "Adaptive Z-Score Threshold τ_ε(t)", 1.0),
+        ("disagreement_rate", "Disagreement Rate ρ_t (%)", 100.0),
         ("mean_cand_q", "Mean Candidate Flip Probability q_u (%)", 100.0),
         ("query_time_s", "Query Time per Round (s)", 1.0),
     ]
@@ -1044,27 +997,6 @@ def main() -> None:
         help="Optional filter matching cfg.budget.step (e.g. --budget-step 1)",
     )
     parser.add_argument(
-        "--dropout-p",
-        nargs="+",
-        type=str,
-        default=None,
-        help="Optional filter on drop_margin dropout_p (e.g. --dropout-p auto or --dropout-p 0.75)",
-    )
-    parser.add_argument(
-        "--alpha",
-        nargs="+",
-        type=float,
-        default=None,
-        help="Optional filter on drop_margin alpha decay exponent (e.g. --alpha 0.5 1.0)",
-    )
-    parser.add_argument(
-        "--beta",
-        nargs="+",
-        type=float,
-        default=None,
-        help="Optional filter on drop_margin kmeans_weight_beta (e.g. --beta 0.0 1.0)",
-    )
-    parser.add_argument(
         "--tag",
         type=str,
         default="",
@@ -1097,9 +1029,6 @@ def main() -> None:
         args.iterations,
         args.budget_init,
         args.budget_step,
-        _parse_float_or_none_filter(args.dropout_p),
-        args.beta,
-        args.alpha,
     )
     print_summary_table(df, args.strategies)
 

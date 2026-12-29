@@ -168,13 +168,12 @@ class SharedMemoryWriter(pl.callbacks.BasePredictionWriter):
     def _get_names(self) -> Tuple[str, str]:
         """Get a unique name for shared memory blocks.
 
-        Distributed Data Parallel creates copies of the parent process. We want all
-        instances of the SharedMemoryWriter to write to the same block of shared
-        memory. The parent and child processes all share the same process group ID.
-        This ID is used to create a common name for all the parallel processes.
+        Uses ``ALFM_SHM_ID`` (set once per ``feature_extraction`` launch and inherited
+        by any DDP workers of that launch) so parallel extraction jobs on different
+        GPUs under the same parent kernel / process group never collide.
         """
-        pgid = os.getpgid(0) if hasattr(os, "getpgid") else os.getpid()
-        return f"feature-{pgid}", f"label-{pgid}"
+        shm_id = os.environ.get("ALFM_SHM_ID") or str(os.getpid())
+        return f"feature-{shm_id}", f"label-{shm_id}"
 
     def _get_shm(self) -> Tuple[SharedMemory, SharedMemory]:
         """Get the shared memory blocks for the SharedMemoryWriter.

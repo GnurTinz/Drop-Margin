@@ -4,6 +4,7 @@ import logging
 import os
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+os.environ.setdefault("USER", os.environ.get("USERNAME", "user"))
 
 import h5py
 import hydra

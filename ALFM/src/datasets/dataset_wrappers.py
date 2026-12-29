@@ -1,10 +1,13 @@
 """Wrapper functions to standardize vision datasets."""
 
 
+import csv
 import glob
 import io
 import os
+from collections import defaultdict
 from typing import Any
+from typing import Dict
 from typing import List
 from typing import Optional
 from typing import Tuple
@@ -373,6 +376,126 @@ class DiabeticRetinopathyWrapper:
         )
 
 
+HAM10000_CLASSES: Tuple[str, ...] = (
+    "akiec",
+    "bcc",
+    "bkl",
+    "df",
+    "mel",
+    "nv",
+    "vasc",
+)
+
+
+def _find_ham10000_root(root: str) -> str:
+    """Locate the directory containing ``HAM10000_metadata.csv``."""
+    candidates: List[str] = []
+    env_dir = os.environ.get("HAM10000_DIR")
+    if env_dir:
+        candidates.append(env_dir)
+    candidates.extend(
+        [
+            os.path.join(root, "ham10000"),
+            os.path.join(root, "skin-cancer-mnist-ham10000"),
+            root,
+            "/kaggle/input/skin-cancer-mnist-ham10000",
+            "/kaggle/input/datasets/kmader/skin-cancer-mnist-ham10000",
+        ]
+    )
+    for base in candidates:
+        if base and os.path.isfile(os.path.join(base, "HAM10000_metadata.csv")):
+            return base
+    # Last-resort scan under /kaggle/input for any attached HAM10000 dataset
+    if os.path.isdir("/kaggle/input"):
+        for match in glob.glob("/kaggle/input/**/HAM10000_metadata.csv", recursive=True):
+            return os.path.dirname(match)
+    raise FileNotFoundError(
+        "HAM10000_metadata.csv not found. Attach Kaggle dataset "
+        "'kmader/skin-cancer-mnist-ham10000' or place files under "
+        f"'{os.path.join(root, 'ham10000')}' (or set HAM10000_DIR)."
+    )
+
+
+class HAM10000KaggleDataset(Dataset[Any]):
+    """HAM10000 Skin Lesion dataset with leakage-free lesion-grouped 80/20 split.
+
+    Reads ``HAM10000_metadata.csv`` and images from ``HAM10000_images_part_1`` /
+    ``HAM10000_images_part_2`` (standard layout of Kaggle
+    ``kmader/skin-cancer-mnist-ham10000``). Groups images by ``lesion_id`` before
+    stratified splitting so identical lesions never leak across train and test.
+    """
+
+    def __init__(
+        self,
+        root: str,
+        train: bool = True,
+        transform: Optional[transforms.Compose] = None,
+        test_ratio: float = 0.2,
+        seed: int = 42,
+    ) -> None:
+        self.root = _find_ham10000_root(root)
+        self.train = train
+        self.transform = transform
+
+        # Index all available .jpg/.png images by image_id (filename stem)
+        image_index: Dict[str, str] = {}
+        for dirpath, _, filenames in os.walk(self.root):
+            for fn in filenames:
+                low = fn.lower()
+                if low.endswith((".jpg", ".jpeg", ".png")):
+                    stem = os.path.splitext(fn)[0]
+                    image_index[stem] = os.path.join(dirpath, fn)
+
+        class_to_idx = {name: i for i, name in enumerate(HAM10000_CLASSES)}
+        lesion_records: Dict[str, List[Tuple[str, int]]] = defaultdict(list)
+        lesion_class: Dict[str, int] = {}
+
+        meta_path = os.path.join(self.root, "HAM10000_metadata.csv")
+        with open(meta_path, newline="", encoding="utf-8") as fh:
+            for row in csv.DictReader(fh):
+                image_id = row["image_id"].strip()
+                dx = row["dx"].strip().lower()
+                lesion_id = row.get("lesion_id", image_id).strip() or image_id
+                if dx not in class_to_idx or image_id not in image_index:
+                    continue
+                label = class_to_idx[dx]
+                lesion_records[lesion_id].append((image_index[image_id], label))
+                lesion_class[lesion_id] = label
+
+        if not lesion_records:
+            raise RuntimeError(
+                f"No valid HAM10000 images matched metadata under '{self.root}'."
+            )
+
+        # Stratified lesion-level split (deterministic across train=True / train=False)
+        rng = np.random.default_rng(seed)
+        class_to_lesions: Dict[int, List[str]] = defaultdict(list)
+        for lid in sorted(lesion_records.keys()):
+            class_to_lesions[lesion_class[lid]].append(lid)
+
+        selected_samples: List[Tuple[str, int]] = []
+        for cls_idx in range(len(HAM10000_CLASSES)):
+            lids = list(class_to_lesions[cls_idx])
+            perm = rng.permutation(len(lids))
+            n_test = max(1, int(round(len(lids) * test_ratio))) if len(lids) > 1 else 0
+            chosen_idx = perm[n_test:] if train else perm[:n_test]
+            for idx in chosen_idx:
+                selected_samples.extend(lesion_records[lids[int(idx)]])
+
+        selected_samples.sort(key=lambda item: item[0])
+        self.samples = selected_samples
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def __getitem__(self, index: int) -> Tuple[Any, int]:
+        path, label = self.samples[index]
+        img = Image.open(path).convert("RGB")
+        if self.transform is not None:
+            img = self.transform(img)
+        return img, label
+
+
 class HAM10000Wrapper:
     @staticmethod
     def __call__(
@@ -380,11 +503,8 @@ class HAM10000Wrapper:
         train: bool,
         transform: Optional[transforms.Compose] = None,
         download: Optional[bool] = False,
-    ) -> Dataset:
-        split = "train+val" if train else "test"
-        return HAM10000Dataset(
-            root, split=split, transform=transform, download=download
-        )
+    ) -> Dataset[Any]:
+        return HAM10000KaggleDataset(root=root, train=train, transform=transform)
 
 
 class HeartFailureWrapper:

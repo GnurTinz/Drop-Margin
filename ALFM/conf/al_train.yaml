@@ -57,9 +57,9 @@ classifier:
 # Model training config 
 dataloader:
   batch_size: 4096
-  num_workers: 1
+  num_workers: 0
   shuffle: false
-  pin_memory: true
+  pin_memory: false
 
   # params for hydra.utils.instantiate
   _target_: torch.utils.data.DataLoader
@@ -75,6 +75,7 @@ trainer:
   logger: false
   default_root_dir: /tmp/${oc.env:USER}/checkpoints
   enable_model_summary: false
+  enable_progress_bar: false
 
   callbacks:
     - _target_: pytorch_lightning.callbacks.ModelCheckpoint
@@ -86,8 +87,6 @@ trainer:
       patience: 20
       min_delta: 1e-3
       check_on_train_epoch_end: true
-
-    - _target_: pytorch_lightning.callbacks.RichProgressBar
 
 
 # Hydra config

@@ -64,18 +64,19 @@ class BaseClassifier(LightningModule):
         y = y.squeeze()
 
         y_pred = self(x)  # logits
-        y_prob = y_pred.softmax(dim=-1)  # class probabilities
-        y_true = y.argmax(dim=1) if y.ndim == 2 else y
+        if stage != "TRAIN":
+            y_prob = y_pred.softmax(dim=-1)  # class probabilities
+            y_true = y.argmax(dim=1) if y.ndim == 2 else y
 
-        for metric in self.metrics[stage]:
-            metric(y_prob, y_true)
-            self.log(
-                f"{stage}_{type(metric).__name__}",
-                metric,
-                on_step=False,
-                on_epoch=True,
-                prog_bar=True,
-            )
+            for metric in self.metrics[stage]:
+                metric(y_prob, y_true)
+                self.log(
+                    f"{stage}_{type(metric).__name__}",
+                    metric,
+                    on_step=False,
+                    on_epoch=True,
+                    prog_bar=False,
+                )
         return y_pred, y
 
     def training_step(self, batch: torch.Tensor, batch_idx: int) -> torch.Tensor:
